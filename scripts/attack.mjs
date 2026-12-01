@@ -1,24 +1,27 @@
-import {distance, lineOpen, sceneLength} from "./movement.mjs";
+import {distance, findApproach, lineOpen, sceneLength} from "./movement.mjs";
+import {conditionSources, hasCondition, hasAny, incapacitated} from "./conditions.mjs";
 import {ID, isAttack} from "./profile.mjs";
 
-const hasAny = (actor,ids) => ids.some(id=>actor.statuses.has(id));
-const dodgeNames = new Set(["閃避", "闪避", "dodge", "dodging"]);
-function isDodging(actor) {
-  return hasAny(actor, ["dodging", "dodge"]) ||
-    actor.appliedEffects.some(effect => dodgeNames.has(effect.name.trim().toLowerCase()));
-}
-export const incapacitated = a => hasAny(a,["incapacitated","unconscious","dead","paralyzed","petrified","stunned"]);
 export function targetable(source,t) {
-  if (t === source || !t?.actor || t.document.hidden || t.combatant?.defeated || t.actor.statuses.has("dead")
+  if (t === source || !t?.actor || t.document.hidden || t.combatant?.defeated || hasCondition(t.actor,"dead")
     || t.actor.statuses.has("coverTotal") || !(t.actor.system.attributes.hp?.value > 0)) return false;
   const disp=t.document.disposition;
   return disp === CONST.TOKEN_DISPOSITIONS.FRIENDLY ||
     (t.actor.type === "character" && t.actor.hasPlayerOwner && disp !== CONST.TOKEN_DISPOSITIONS.HOSTILE);
 }
 
+export function legalTarget(source, target) {
+  return targetable(source,target) && !conditionSources(source,"charmed").includes(target);
+}
+
+export function selectApproach(source, range, history) {
+  const charmers = conditionSources(source,"charmed");
+  const candidates = canvas.tokens.placeables.filter(t => targetable(source,t) && !charmers.includes(t));
+  return findApproach(source,candidates,range,history);
+}
+
 export function selectTarget(source) {
-  return canvas.tokens.placeables.filter(t=>targetable(source,t)).map(t=>({t,d:distance(source,t)}))
-    .sort((a,b)=>a.d-b.d || a.t.id.localeCompare(b.t.id))[0]?.t;
+  return selectApproach(source,sceneLength(5))?.target;
 }
 
 export function reach({item,activity}) {
@@ -33,12 +36,14 @@ export function reach({item,activity}) {
 
 export function attackModifiers(a,b,r,nearby) {
   const near = distance(a,b) <= sceneLength(5)+0.001;
-  const prone = b.actor.statuses.has("prone");
-  const advantage = hasAny(b.actor,["restrained","blinded","unconscious","paralyzed","stunned","petrified"]) || (near && prone);
-  const disadvantage = isDodging(b.actor) || hasAny(a.actor,["restrained","prone","poisoned","blinded"]) || (!near && prone) ||
+  const prone = hasCondition(b.actor,"prone");
+  const fearInSight = !hasCondition(a.actor,"blinded") && conditionSources(a,"frightened").some(source =>
+    !source.document.hidden && !a.checkCollision(source.center,{origin:a.center, type:"sight", mode:"any"}));
+  const advantage = hasAny(b.actor,["restrained","blinded","unconscious","sleeping","paralyzed","stunned","petrified"]) || (near && prone);
+  const disadvantage = fearInSight || hasCondition(b.actor,"dodging") || hasAny(a.actor,["restrained","prone","poisoned","blinded"]) || (!near && prone) ||
     distance(a,b) > r.normal+0.001 || (r.ranged && nearby.some(t=>targetable(a,t) && !incapacitated(t.actor) &&
-    !t.actor.statuses.has("blinded") && distance(a,t)<=sceneLength(5)+0.001 && lineOpen(a,t)));
-  return {advantage,disadvantage,closeCritical:near && hasAny(b.actor,["paralyzed","unconscious"])};
+    !hasCondition(t.actor,"blinded") && distance(a,t)<=sceneLength(5)+0.001 && lineOpen(a,t)));
+  return {advantage,disadvantage,closeCritical:near && hasAny(b.actor,["paralyzed","unconscious","sleeping"])};
 }
 
 function speaker(t) {
@@ -94,7 +99,7 @@ export async function strike(source,target,entry,r,guard) {
   }
   const used=await activity.use({subsequentActions:false, create:false, consume:{spellSlot:false}},
     quiet, {create:false, ...msg(source,target)});
-  if (!guard() || !targetable(source,target)) return false;
+  if (!guard() || !legalTarget(source,target)) return false;
   if (!used) throw Error("系統取消了活動，請由 GM 接手此回合。");
   let critical=false, multiplier=1;
   if (isAttack(activity)) {
@@ -109,10 +114,10 @@ export async function strike(source,target,entry,r,guard) {
     critical=roll.isCritical || flags.closeCritical;
   } else {
     const ability=Array.from(activity.save.ability)[0], dc=activity.save.dc.value;
-    const autoFail=["str","dex"].includes(ability) && hasAny(target.actor,["paralyzed","petrified","stunned","unconscious"]);
+    const autoFail=["str","dex"].includes(ability) && hasAny(target.actor,["paralyzed","petrified","stunned","unconscious","sleeping"]);
     if (!autoFail) {
       const saves=await target.actor.rollSavingThrow({ability,target:dc,disadvantage:ability==="dex" &&
-        target.actor.statuses.has("restrained")},quiet,msg(target,target));
+        hasCondition(target.actor,"restrained")},quiet,msg(target,target));
       if (!guard()) return false;
       if (!saves?.length) throw Error("豁免擲骰已取消。");
       if (saves[0].total>=dc) multiplier=({half:0.5,full:1,none:0})[activity.damage.onSave] ?? 0;

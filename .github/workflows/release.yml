@@ -1,0 +1,38 @@
+name: Publish Foundry module
+on:
+  push:
+    branches: [main]
+    paths: [module.json]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: foundry-release
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate scripts and build install files
+        run: |
+          for file in scripts/*.mjs; do node --check "$file"; done
+          python3 .github/package.py
+      - name: Publish version and check public downloads
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version=$(jq -r .version module.json)
+          id=$(jq -r .id module.json)
+          assets="../release-$id-$version"
+          gh release create "v$version" "$assets/module.json" "$assets/$id.zip" \
+            --target "$GITHUB_SHA" --title "小怪自動戰鬥 v$version" --generate-notes --latest
+          for asset in module.json "$id.zip"; do
+            url="https://github.com/$GITHUB_REPOSITORY/releases/download/v$version/$asset"
+            if [[ "$asset" == module.json ]]; then url=$(jq -r .manifest module.json); fi
+            curl --fail --location --silent --show-error --retry 5 --retry-all-errors "$url" -o "$RUNNER_TEMP/$asset"
+            cmp "$assets/$asset" "$RUNNER_TEMP/$asset"
+          done

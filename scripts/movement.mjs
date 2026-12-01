@@ -1,3 +1,5 @@
+import {clearProne, conditionSources, hasCondition, hasAny} from "./conditions.mjs";
+
 const EPS = 0.001;
 const spot = token => ({x:token.document.x, y:token.document.y, elevation:token.document.elevation});
 const center = (token,p=spot(token)) => token.document.getCenterPoint(p);
@@ -33,8 +35,17 @@ export function distance(a,b,p=spot(a)) {
 
 export function lineOpen(a,b,p=spot(a)) {
   const start = center(a,p), end = center(b);
-  // A solid transparent barrier can block the attack even when the target is visible.
-  return ["sight","move"].every(type=>!a.checkCollision(end,{origin:start, type, mode:"any"}));
+  const length = Math.hypot(end.x-start.x,end.y-start.y);
+  if (!length) return true;
+  // Foundry rounds wall intersections to pixels. A ray exactly touching a door
+  // jamb can otherwise switch sides between previewing a square and arriving.
+  const dx = (end.y-start.y)/length * 2, dy = (start.x-end.x)/length * 2;
+  for (const offset of [0,1,-1]) {
+    const origin = {...start,x:start.x+offset*dx,y:start.y+offset*dy};
+    const dest = {...end,x:end.x+offset*dx,y:end.y+offset*dy};
+    if (["sight","move"].some(type=>a.checkCollision(dest,{origin,type,mode:"any"}))) return false;
+  }
+  return true;
 }
 
 export function canReach(a,b,range,p=spot(a)) {
@@ -42,8 +53,7 @@ export function canReach(a,b,range,p=spot(a)) {
 }
 
 export function walkSpeed(token) {
-  const s = token.actor.statuses;
-  if (["grappled","restrained","paralyzed","petrified","unconscious","dead","stunned"].some(id=>s.has(id))) return 0;
+  if (hasAny(token.actor, ["grappled","restrained","paralyzed","petrified","unconscious","dead","stunned"])) return 0;
   const move = token.actor.system.attributes.movement;
   return Math.max(0, sceneLength(move.walk, move.units));
 }
@@ -61,15 +71,15 @@ function remaining(token, movement) {
 }
 
 export async function standIfPossible(token, movement) {
-  if (movement.triedStanding || !token.actor.statuses.has("prone")) return;
+  if (movement.triedStanding || !hasCondition(token.actor, "prone")) return;
   const cost = walkSpeed(token) / 2;
   if (cost <= 0 || remaining(token, movement) + EPS < cost) return;
   movement.triedStanding = true;
-  await token.actor.toggleStatusEffect("prone", {active: false});
-  if (!token.actor.statuses.has("prone")) movement.spent += cost;
+  await clearProne(token.actor);
+  if (!hasCondition(token.actor, "prone")) movement.spent += cost;
 }
 
-const walkingCost = token => token.actor.statuses.has("prone") ? 2 : 1;
+const walkingCost = token => hasCondition(token.actor, "prone") ? 2 : 1;
 
 export function routeBudget(token, movement) {
   return travelCost(token, movement.history) + remaining(token, movement) / walkingCost(token);
@@ -82,7 +92,7 @@ export async function followRoute(token, target, range, route, movement, canCont
     const before = travelCost(token, history);
     const rate = walkingCost(token);
     if ((travelCost(token, [...history, dest]) - before) * rate > remaining(token, movement) + EPS) break;
-    if (!stepOpen(token, spot(token), dest)) break;
+    if (!stepOpen(token, spot(token), dest, conditionSources(token, "frightened"))) break;
     const moved = await token.document.move({...dest, action: rate === 2 ? "crawl" : "walk"}, {method:"api", showRuler:false});
     await token.movementAnimationPromise;
     const actual = spot(token);
@@ -103,9 +113,10 @@ function overlaps(a,p,other) {
   return p.x < q.x + other.w-EPS && p.x+a.w > q.x+EPS && p.y < q.y+other.h-EPS && p.y+a.h > q.y+EPS;
 }
 
-export function stepOpen(a,from,to) {
+export function stepOpen(a,from,to,fears=[]) {
   const r = canvas.dimensions.sceneRect;
   if (to.x < r.x || to.y < r.y || to.x + a.w > r.right + EPS || to.y + a.h > r.bottom + EPS) return false;
+  if (fears.some(source => distance(a,source,to) + EPS < distance(a,source,from))) return false;
   if (canvas.tokens.placeables.some(t => t !== a && t.actor && !t.actor.statuses.has("dead") && overlaps(a,to,t))) return false;
   const s=center(a,from), d=center(a,to);
   if (a.checkCollision(d,{origin:s,type:"move"})) return false;
@@ -138,38 +149,68 @@ export function travelCost(token, steps) {
   return steps.length < 2 ? 0 : canvas.grid.measurePath(steps.map(p=>center(token,p))).distance;
 }
 
-// Search one route beyond this turn's speed, then walk only its affordable prefix.
-export function planRoute(a,b,range,history,budget) {
+// One search compares the cost of reaching a legal attack square for every
+// candidate. A partial path toward a wall is never a successful approach.
+export function findApproach(a,targets,range,history=[spot(a)]) {
+  if (!targets.length) return;
   const start = spot(a);
-  if (budget <= travelCost(a, history) + EPS || canReach(a,b,range,start)) return [];
+  const fears = conditionSources(a, "frightened");
+  const sorted = targets.map(target => ({target, direct:distance(a,target)}))
+    .filter(({target,direct}) => !fears.includes(target) || direct <= range + EPS)
+    .sort((x,y) => x.direct-y.direct || x.target.id.localeCompare(y.target.id));
+  const inRange = sorted.find(({target,direct}) => direct <= range + EPS && lineOpen(a,target));
+  if (inRange) return {target:inRange.target, path:[]};
+  if (!sorted.length || !walkSpeed(a)) return;
   const key = p => Math.round(p.x)+","+Math.round(p.y);
-  const gap = p=>Math.max(0,distance(a,b,p)-range);
-  const goal=center(b);
-  const straight=p=>{ const c=center(a,p); return Math.hypot(c.x-goal.x,c.y-goal.y); };
-  const initial = {p:start,path:[],cost:0,gap:gap(start),straight:straight(start)};
-  const open=[initial], visited=new Map([[key(start),0]]);
-  let best=initial;
-  for (let i=0; open.length && i<650; i++) {
-    open.sort((x,y)=>(y.cost+y.gap)-(x.cost+x.gap) || y.gap-x.gap || y.straight-x.straight);
+  function estimate(p) {
+    let closest, gap = Infinity, straight = Infinity;
+    const c = center(a,p);
+    for (const {target} of sorted) {
+      const d = Math.max(0,distance(a,target,p)-range);
+      const goal = center(target);
+      const pixels = Math.hypot(c.x-goal.x,c.y-goal.y);
+      if (d < gap || (d === gap && pixels < straight)) { closest=target; gap=d; straight=pixels; }
+    }
+    // Alternating diagonals can make a continuation cheaper than a fresh
+    // measurement by one grid interval.
+    return {closest, gap, lower:Math.max(0,gap - canvas.grid.distance), straight};
+  }
+  const baseCost = travelCost(a,history);
+  const initial = {p:start,path:[],cost:baseCost,...estimate(start)};
+  const open=[initial], visited=new Map([[key(start),baseCost]]);
+  for (let expanded=0; open.length && expanded<1500;) {
+    open.sort((x,y)=>(y.cost+y.lower)-(x.cost+x.lower) || y.gap-x.gap || y.straight-x.straight);
     const curr=open.pop();
     if (curr.cost > visited.get(key(curr.p))+EPS) continue;
-    if (curr.gap < best.gap || (curr.gap === best.gap && curr.cost < best.cost)) best=curr;
-    if (curr.gap <= EPS && canReach(a,b,range,curr.p)) { best=curr; break; }
-    for (const p of neighbours(a,curr.p,b)) {
+    expanded++;
+    if (curr.gap <= EPS) {
+      const goal = sorted.find(({target}) => canReach(a,target,range,curr.p));
+      if (goal) return {target:goal.target, path:curr.path};
+    }
+    for (const p of neighbours(a,curr.p,curr.closest)) {
       const k=key(p);
-      if ((visited.get(k) ?? Infinity) <= curr.cost+EPS || !stepOpen(a,curr.p,p)) continue;
+      if ((visited.get(k) ?? Infinity) <= curr.cost+EPS) continue;
       const path=[...curr.path,p];
       const cost=travelCost(a,[...history,...path]);
-      if (cost+EPS >= (visited.get(k) ?? Infinity)) continue;
+      if (cost+EPS >= (visited.get(k) ?? Infinity) || !stepOpen(a,curr.p,p,fears)) continue;
       visited.set(k,cost);
-      open.push({p,path,cost,gap:gap(p),straight:straight(p)});
+      open.push({p,path,cost,...estimate(p)});
     }
   }
+}
+
+export function affordableRoute(a,path,history,budget) {
   const payable=[];
-  for (const p of best.path) {
+  for (const p of path) {
     if (travelCost(a,[...history,...payable,p]) > budget+EPS) break;
     payable.push(p);
   }
   return payable;
+}
+
+export function planRoute(a,b,range,history,budget) {
+  if (budget <= travelCost(a,history) + EPS) return [];
+  const approach = findApproach(a,[b],range,history);
+  return affordableRoute(a,approach?.path ?? [],history,budget);
 }
 

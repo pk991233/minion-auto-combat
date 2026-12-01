@@ -1,6 +1,7 @@
 import {ID, enabled, marker, profile, renderHUD} from "./profile.mjs";
-import {reach, selectTarget, targetable, strike, incapacitated} from "./attack.mjs";
-import {canReach, followRoute, planRoute, routeBudget, standIfPossible, turnMovement} from "./movement.mjs";
+import {reach, selectApproach, legalTarget, strike} from "./attack.mjs";
+import {incapacitated} from "./conditions.mjs";
+import {affordableRoute, canReach, followRoute, planRoute, routeBudget, standIfPossible, turnMovement} from "./movement.mjs";
 
 const jobs=new Map();
 const chains=new Map();
@@ -12,19 +13,21 @@ function sameTurn(combat,combatant,round) {
     (!combat.scene || combat.scene.id===canvas.scene.id);
 }
 
-function routeForAttack(token, target, range, movement) {
+function routeForAttack(token, approach, range, movement) {
+  const {target,path} = approach;
   if (canReach(token, target, range.normal)) return [];
   const budget = routeBudget(token, movement);
-  const route = planRoute(token, target, range.normal, movement.history, budget);
+  if (range.normal === range.max) {
+    const route = affordableRoute(token,path,movement.history,budget);
+    return route.length === path.length ? route : null;
+  }
+  const route = planRoute(token,target,range.normal,movement.history,budget);
   // Take the closest affordable shot on this approach, including long range.
   const lastShot = route.findLastIndex(p => canReach(token, target, range.max, p));
   if (lastShot >= 0) return route.slice(0, lastShot + 1);
   if (canReach(token, target, range.max)) return [];
-  if (range.normal < range.max) {
-    const alternate = planRoute(token, target, range.max, movement.history, budget);
-    if (alternate.length && canReach(token, target, range.max, alternate.at(-1))) return alternate;
-  }
-  return null;
+  const alternate = affordableRoute(token,path,movement.history,budget);
+  return alternate.length === path.length ? alternate : null;
 }
 
 async function reportDash(token) {
@@ -45,8 +48,6 @@ async function takeActions(token, rows, canAct) {
     const [itemId, activityId] = row.key.split(".");
     for (let n = 0; n < row.count; n++) {
       if (!canAct()) return;
-      const target = selectTarget(token);
-      if (!target) return;
       // Moving or spending a resource can refresh a synthetic actor's items.
       const item = token.actor.items.get(itemId);
       const activity = item?.system.activities.get(activityId);
@@ -54,8 +55,11 @@ async function takeActions(token, rows, canAct) {
       const entry = {item, activity};
       const range = reach(entry);
       if (range.max <= 0) break;
-      const route = routeForAttack(token, target, range, movement);
-      const canContinue = () => canAct() && targetable(token, target);
+      const approach = selectApproach(token,range.max,movement.history);
+      if (!approach) break;
+      const target = approach.target;
+      const route = routeForAttack(token, approach, range, movement);
+      const canContinue = () => canAct() && legalTarget(token, target);
       if (route) await followRoute(token, target, range.normal, route, movement, canContinue);
       if (!canContinue()) return;
       if (!canReach(token, target, range.max)) {
@@ -69,13 +73,15 @@ async function takeActions(token, rows, canAct) {
   }
   if (!pursuit || !canAct()) return;
   const {target, range} = pursuit;
-  const canContinue = () => canAct() && targetable(token, target);
+  const canContinue = () => canAct() && legalTarget(token, target);
   if (!canContinue()) return;
   movement.dashed = !usedAction;
   const beforeStanding = movement.spent;
   if (movement.dashed) await standIfPossible(token, movement);
   if (!canContinue()) return;
-  const route = planRoute(token, target, range.normal, movement.history, routeBudget(token, movement));
+  const budget = routeBudget(token,movement);
+  let route = planRoute(token,target,range.normal,movement.history,budget);
+  if (!route.length && range.normal < range.max) route = planRoute(token,target,range.max,movement.history,budget);
   if (movement.dashed && (route.length || movement.spent > beforeStanding)) await reportDash(token);
   await followRoute(token, target, range.normal, route, movement, canContinue);
 }
@@ -92,7 +98,7 @@ async function play(combat,combatant,round,token,job) {
   }
   // Persist before side effects. Reconnection after an interrupted attack leaves the turn to the GM.
   await combatant.setFlag(ID,"lastRound",round);
-  if (canAct() && await takeActions(token, cfg.rows, canAct) === false) return;
+  if (canAct() && await takeActions(token, cfg.rows, canAct) === false && canAct()) return;
   if (!guard()) return;
   const chain=chains.get(combat.id) ?? new Set();
   chain.add(combatant.id);
