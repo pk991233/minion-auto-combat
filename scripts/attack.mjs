@@ -1,5 +1,6 @@
 import {distance, findApproach, lineOpen, sceneLength} from "./movement.mjs";
 import {conditionSources, hasCondition, hasAny, incapacitated} from "./conditions.mjs";
+import {dodgeApplies} from "./dodge.mjs";
 import {ID, isAttack} from "./profile.mjs";
 
 export function targetable(source,t) {
@@ -40,10 +41,35 @@ export function attackModifiers(a,b,r,nearby) {
   const fearInSight = !hasCondition(a.actor,"blinded") && conditionSources(a,"frightened").some(source =>
     !source.document.hidden && !a.checkCollision(source.center,{origin:a.center, type:"sight", mode:"any"}));
   const advantage = hasAny(b.actor,["restrained","blinded","unconscious","sleeping","paralyzed","stunned","petrified"]) || (near && prone);
-  const disadvantage = fearInSight || hasCondition(b.actor,"dodging") || hasAny(a.actor,["restrained","prone","poisoned","blinded"]) || (!near && prone) ||
+  const disadvantage = fearInSight || dodgeApplies(b,a) || hasAny(a.actor,["restrained","prone","poisoned","blinded"]) || (!near && prone) ||
     distance(a,b) > r.normal+0.001 || (r.ranged && nearby.some(t=>targetable(a,t) && !incapacitated(t.actor) &&
     !hasCondition(t.actor,"blinded") && distance(a,t)<=sceneLength(5)+0.001 && lineOpen(a,t)));
   return {advantage,disadvantage,closeCritical:near && hasAny(b.actor,["paralyzed","unconscious","sleeping"])};
+}
+
+function saveModifiers(target, ability) {
+  if (ability !== "dex") return {};
+  const advantage = dodgeApplies(target);
+  const disadvantage = hasCondition(target.actor, "restrained");
+  if (!advantage && !disadvantage) return {};
+  // A prepared mode of 0 may already contain both an advantage and a disadvantage.
+  // Include the new sources before dnd5e resolves that mode, including AE overrides.
+  const system = target.actor.system;
+  const path = "abilities.dex.save.roll.mode";
+  const field = system.schema.getField(path);
+  if (field?.constructor.combineFields) {
+    const flags = field.constructor.combineFields(system, [path], {
+      advantages:{count:Number(advantage)}, disadvantages:{count:Number(disadvantage)}
+    });
+    return {advantage:flags.advantage, disadvantage:flags.disadvantage};
+  }
+  return {advantage, disadvantage};
+}
+
+function applyMidiModifiers(details, flags) {
+  for (const key of ["advantage", "disadvantage"]) {
+    if (flags[key] && !details[key] && !details.modifierTracker?.[key]?.isSuppressed) details[key] = true;
+  }
 }
 
 function speaker(t) {
@@ -78,21 +104,38 @@ export async function strike(source,target,entry,r,guard) {
   const ammoId=choices.find(o=>o.value && source.actor.items.get(o.value)?.system.quantity > 0)?.value;
   if (choices.some(o=>o.value) && !ammoId) return true;
   const ammo=ammoId ? source.actor.items.get(ammoId) : undefined;
-  if (game.modules.get("midi-qol")?.active && activity.midiProperties) {
+  const midiActive = game.modules.get("midi-qol")?.active;
+  if (midiActive && activity.midiProperties) {
     const midi = globalThis.MidiQOL;
     if (typeof midi?.completeActivityUse !== "function") throw Error("Midi-QOL 尚未提供活動執行介面。");
-    const flags = isAttack(activity) ? attackModifiers(source,target,r,canvas.tokens.placeables) : {};
-    const workflow = await midi.completeActivityUse(activity.uuid, {
-      consume:{spellSlot:false},
-      midiOptions:{
-        targetUuids:[target.document.uuid], ignoreUserTargets:true,
-        workflowOptions:{
-          targetConfirmation:"none", autoRollAttack:true, autoRollDamage:"onHit",
-          fastForwardAttack:true, fastForwardDamage:true, autoConsumeResource:"both",
-          advantage:flags.advantage, disadvantage:flags.disadvantage
+    const attack = isAttack(activity);
+    const hook = attack ? "midi-qol.preAttackRollConfig" : "midi-qol.preTargetSave";
+    const useId = foundry.utils.randomID();
+    // Midi computes its own flags first. Add only missing sources on this one
+    // workflow, before its attack or the target owner's save is rolled.
+    const hookId = Hooks.on(hook, attack ? workflow => {
+      if (workflow.workflowOptions?.[ID] !== useId || !workflow.targets.has(target)) return;
+      applyMidiModifiers(workflow, attackModifiers(source,target,r,canvas.tokens.placeables));
+    } : (defender, workflow, details) => {
+      if (workflow.workflowOptions?.[ID] !== useId || defender !== target || details.rollType !== "save") return;
+      applyMidiModifiers(details, saveModifiers(target, details.rollAbilities[0]));
+    });
+    let workflow;
+    try {
+      workflow = await midi.completeActivityUse(activity.uuid, {
+        consume:{spellSlot:false},
+        midiOptions:{
+          targetUuids:[target.document.uuid], ignoreUserTargets:true,
+          workflowOptions:{
+            targetConfirmation:"none", autoRollAttack:true, autoRollDamage:"onHit",
+            fastForwardAttack:true, fastForwardDamage:true, autoConsumeResource:"both",
+            [ID]:useId
+          }
         }
-      }
-    }, {configure:false}, msg(source,target));
+      }, {configure:false}, msg(source,target));
+    } finally {
+      Hooks.off(hook, hookId);
+    }
     if (!guard()) return false;
     if (!workflow || workflow.aborted) throw Error("Midi-QOL 的活動已取消或未完成，請檢查聊天卡。");
     return true;
@@ -116,8 +159,11 @@ export async function strike(source,target,entry,r,guard) {
     const ability=Array.from(activity.save.ability)[0], dc=activity.save.dc.value;
     const autoFail=["str","dex"].includes(ability) && hasAny(target.actor,["paralyzed","petrified","stunned","unconscious","sleeping"]);
     if (!autoFail) {
-      const saves=await target.actor.rollSavingThrow({ability,target:dc,disadvantage:ability==="dex" &&
-        hasCondition(target.actor,"restrained")},quiet,msg(target,target));
+      const flags = saveModifiers(target, ability);
+      const config = {ability, target:dc, ...flags};
+      // Midi can also wrap an actor's save when the activity itself is native.
+      if (midiActive) config.midiOptions = {...flags};
+      const saves=await target.actor.rollSavingThrow(config,quiet,msg(target,target));
       if (!guard()) return false;
       if (!saves?.length) throw Error("豁免擲骰已取消。");
       if (saves[0].total>=dc) multiplier=({half:0.5,full:1,none:0})[activity.damage.onSave] ?? 0;

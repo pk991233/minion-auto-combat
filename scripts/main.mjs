@@ -1,5 +1,6 @@
 import {ID, enabled, marker, profile, renderHUD} from "./profile.mjs";
 import {reach, selectApproach, legalTarget, strike} from "./attack.mjs";
+import {registerDodgeTiming} from "./dodge.mjs";
 import {incapacitated} from "./conditions.mjs";
 import {affordableRoute, canReach, followRoute, planRoute, routeBudget, standIfPossible, turnMovement} from "./movement.mjs";
 
@@ -133,6 +134,7 @@ function schedule(combat) {
 
 Hooks.once("init",()=>{
   if (game.release.generation!==13 || game.system.id!=="dnd5e" || !/^5\./.test(game.system.version)) return;
+  registerDodgeTiming();
   game.settings.register(ID,"applyDamage",{name:"自動套用傷害",hint:"命中或豁免結算後，由 dnd5e 處理抗性、免疫與暫時生命值。使用 Midi-QOL 活動時，依 Midi-QOL 世界的扣血設定。",scope:"world",config:true,type:Boolean,default:true});
   Hooks.on("renderTokenHUD",renderHUD);
   Hooks.on("combatTurnChange",schedule);
