@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import {test} from "node:test";
 import {createTurnRunner, turnMembers} from "../scripts/turns.mjs";
+import {strike} from "../scripts/attack.mjs";
 
 function setup({leader="a",auto=["a","b"],group=true,callback,legacy=false}={}) {
   const scene={id:"field"};
@@ -126,4 +127,51 @@ test("inactive GM and paused client take no action",async()=>{
   await run();
   assert.deepEqual(events,[]);
   assert.equal(turnMembers(combat).length,2);
+});
+
+function midiFixture(options) {
+  const fixture=setup(options);
+  const {t}=fixture;
+  t.actor.system.attributes.ac={value:10};
+  game.modules.set("midi-qol",{active:true});
+  globalThis.foundry={utils:{randomID:()=>crypto.randomUUID()}};
+  globalThis.ChatMessage={getSpeaker:({token})=>token.uuid};
+  globalThis.Hooks={on(){return 1;},off(){}};
+  const uses=[];
+  globalThis.MidiQOL={async completeActivityUse(uuid,usage,dialog,message) {
+    assert.deepEqual(usage.midiOptions.targetUuids,[t.token.uuid]);
+    uses.push({speaker:message.data.speaker,options:usage.midiOptions.workflowOptions});
+    return {};
+  }};
+  async function hit(c,type="action",kind="midiAttack") {
+    const activity={type:kind,uuid:c.id+".attack",midiProperties:{},activation:{type}};
+    await strike(c.object,t.object,{item:c.actor.items[0],activity},{},()=>true);
+    return uses.at(-1).options;
+  }
+  return {...fixture,uses,hit};
+}
+
+test("H02: repeated shared attacks must not consume a reaction or ask for one next round",async()=>{
+  for(const leader of ["a","b"]) {
+    const {combat,hit,uses}=midiFixture({leader});
+    const runner=createTurnRunner(async(token,rows)=>{
+      for(let n=0;n<rows[0].count;n++) await hit(combat.combatants.get(token.id));
+    });
+    for(combat.round=1;combat.round<=3;combat.round++) await runner.schedule(combat);
+    const order=leader==="a"?["a","b","b"]:["b","b","a"];
+    assert.deepEqual(uses.map(u=>u.speaker),[...order,...order,...order].map(id=>"Token."+id));
+    for(const {options} of uses) assert.equal(options.notReaction,true);
+  }
+});
+
+test("H02: scope the Midi option to ordinary attacks in the active group",async()=>{
+  const {a,b,t,combat,hit}=midiFixture({legacy:true});
+  assert.equal((await hit(b,"attack")).notReaction,true);
+  assert.equal((await hit(b,"reaction")).notReaction,undefined);
+  assert.equal((await hit(b,"action","midiSave")).notReaction,undefined);
+  assert.equal((await hit(t)).notReaction,undefined);
+  combat.combatant=t;
+  assert.equal((await hit(a)).notReaction,undefined);
+  const solo=midiFixture({group:false});
+  assert.equal((await solo.hit(solo.a)).notReaction,undefined);
 });

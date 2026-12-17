@@ -2,6 +2,7 @@ import {distance, findApproach, lineOpen, sceneLength} from "./movement.mjs";
 import {conditionSources, hasCondition, hasAny, incapacitated} from "./conditions.mjs";
 import {dodgeApplies} from "./dodge.mjs";
 import {ID, isAttack} from "./profile.mjs";
+import {turnMembers} from "./turns.mjs";
 
 export function targetable(source,t) {
   if (t === source || !t?.actor || t.document.hidden || t.combatant?.defeated || hasCondition(t.actor,"dead")
@@ -94,6 +95,17 @@ function combineDamage(rolls) {
   return Array.from(groups.values(),g=>({...g,value:Math.max(0,g.value)}));
 }
 
+// Midi sees only the representative as on turn. Without this per-use hint
+// it can charge an ordinary attack to the other member's reaction.
+function isSharedAttack(source, activity) {
+  const combat = game.combat;
+  if (!combat?.started || !isAttack(activity)) return false;
+  const activation = activity.effectiveActivationType ?? activity.activation?.type;
+  if (activation && !["action", "attack"].includes(activation)) return false;
+  const members = turnMembers(combat);
+  return members.length > 1 && members.some(c => c.token?.uuid === source.document.uuid);
+}
+
 const quiet={configure:false};
 export async function strike(source,target,entry,r,guard) {
   const {item,activity}=entry;
@@ -129,6 +141,7 @@ export async function strike(source,target,entry,r,guard) {
           workflowOptions:{
             targetConfirmation:"none", autoRollAttack:true, autoRollDamage:"onHit",
             fastForwardAttack:true, fastForwardDamage:true, autoConsumeResource:"both",
+            ...(isSharedAttack(source, activity) ? {notReaction:true} : {}),
             [ID]:useId
           }
         }
