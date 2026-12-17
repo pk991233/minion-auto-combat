@@ -1,10 +1,12 @@
 import {hasCondition, incapacitated, isDodgeEffect} from "./conditions.mjs";
 import {distance, sceneLength, walkSpeed} from "./movement.mjs";
 import {ID} from "./profile.mjs";
+import {turnMembers} from "./turns.mjs";
 
 function dodgeStart(actor) {
   const combat = game.combat;
-  const inCombat = combat?.started && combat.turns.some(c => c.actor?.uuid === actor?.uuid);
+  const inCombat = combat?.started && combat.turns.some(slot =>
+    turnMembers(combat, slot).some(c => c.actor?.uuid === actor?.uuid));
   return {use: foundry.utils.randomID(), combat: inCombat ? combat.id : null, time: game.time.worldTime};
 }
 
@@ -25,10 +27,11 @@ function recordTurnStart(combat, changes, options) {
   const previous = combat.started ? combat.round * count + (combat.turn ?? -1) : count - 1;
   // A manual advance can cross several turns. Each combatant needs at most one snapshot.
   for (let slot = Math.max(previous + 1, end - count + 1); slot <= end; slot++) {
-    const defender = combat.turns[slot % count];
-    if (!defender?.actor) continue;
-    const uses = Array.from(defender.actor.allApplicableEffects()).filter(isDodgeEffect).map(dodgeUse);
-    if (uses.length) foundry.utils.setProperty(changes, `flags.${ID}.expiredDodge.${defender.id}`, uses);
+    for (const defender of turnMembers(combat, combat.turns[slot % count])) {
+      if (!defender?.actor) continue;
+      const uses = Array.from(defender.actor.allApplicableEffects()).filter(isDodgeEffect).map(dodgeUse);
+      if (uses.length) foundry.utils.setProperty(changes, `flags.${ID}.expiredDodge.${defender.id}`, uses);
+    }
   }
 }
 
@@ -52,7 +55,8 @@ function dodgeInEffect(effect, target) {
   const start = effect.getFlag(ID, "dodgeStart");
   const combat = game.combat;
   if (start?.combat && (combat?.id !== start.combat || !combat.started)) return false;
-  const defender = combat?.started && combat.turns.find(c => c.token?.uuid === target.document.uuid);
+  const members = combat?.started ? combat.turns.map(slot => turnMembers(combat, slot)) : [];
+  const defender = members.flat().find(c => c.token?.uuid === target.document.uuid);
   if (defender && combat.getFlag(ID, "expiredDodge")?.[defender.id]?.includes(dodgeUse(effect))) return false;
   if (!start) return true;
   if (start.use) {
@@ -61,8 +65,8 @@ function dodgeInEffect(effect, target) {
   }
   // Support in-progress effects from the earlier v0.1.4 preview.
   if (!defender) return false;
-  const defenderTurn = combat.turns.indexOf(defender);
-  const originTurn = combat.turns.findIndex(c => c.id === start.combatant);
+  const defenderTurn = members.findIndex(group => group.includes(defender));
+  const originTurn = members.findIndex(group => group.some(c => c.id === start.combatant));
   const expiresRound = start.round + Number(defenderTurn <= (originTurn < 0 ? start.turn : originTurn));
   return combat.round < expiresRound || (combat.round === expiresRound && combat.turn < defenderTurn);
 }

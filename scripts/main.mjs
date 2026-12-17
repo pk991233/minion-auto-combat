@@ -1,18 +1,10 @@
-import {ID, enabled, marker, profile, renderHUD} from "./profile.mjs";
+import {ID, renderHUD} from "./profile.mjs";
 import {reach, selectApproach, legalTarget, strike} from "./attack.mjs";
 import {registerDodgeTiming} from "./dodge.mjs";
-import {incapacitated} from "./conditions.mjs";
+import {createTurnRunner, turnMembers} from "./turns.mjs";
 import {affordableRoute, canReach, followRoute, planRoute, routeBudget, standIfPossible, turnMovement} from "./movement.mjs";
 
-const jobs=new Map();
-const chains=new Map();
-
-function sameTurn(combat,combatant,round) {
-  return game.user.isActiveGM && game.combat?.id===combat.id && combat.started &&
-    combat.round===round && combat.combatant?.id===combatant.id && !game.paused &&
-    canvas.ready && !!canvas.scene && combatant.token?.parent?.id===canvas.scene.id &&
-    (!combat.scene || combat.scene.id===canvas.scene.id);
-}
+const {schedule, cancelEffect, cancel} = createTurnRunner(takeActions);
 
 function routeForAttack(token, approach, range, movement) {
   const {target,path} = approach;
@@ -87,51 +79,6 @@ async function takeActions(token, rows, canAct) {
   await followRoute(token, target, range.normal, route, movement, canContinue);
 }
 
-async function play(combat,combatant,round,token,job) {
-  const guard=()=>!job.cancelled && sameTurn(combat,combatant,round) &&
-    canvas.tokens.get(token.id)===token && enabled(token);
-  if (!guard() || combatant.getFlag(ID,"lastRound")===round) return;
-  const canAct=()=>guard() && !combatant.defeated && token.actor.system.attributes.hp?.value>0 && !incapacitated(token.actor);
-  const cfg=profile(token);
-  if (canAct() && !cfg.valid) {
-    ui.notifications.warn(token.name+"：請從 Token 的機器人按鈕指定攻擊順序。本回合交由 GM。");
-    return;
-  }
-  // Persist before side effects. Reconnection after an interrupted attack leaves the turn to the GM.
-  await combatant.setFlag(ID,"lastRound",round);
-  if (canAct() && await takeActions(token, cfg.rows, canAct) === false && canAct()) return;
-  if (!guard()) return;
-  const chain=chains.get(combat.id) ?? new Set();
-  chain.add(combatant.id);
-  chains.set(combat.id,chain);
-  const manualTurn=combat.turns.some(c=>!c.defeated && !enabled(canvas.tokens.get(c.tokenId)));
-  if (!manualTurn && combat.turns.filter(c=>!c.defeated).every(c=>chain.has(c.id))) {
-    chains.delete(combat.id);
-    ui.notifications.info("場上只剩自動小怪，已完成一輪。請由 GM 推進或結束戰鬥。");
-    return;
-  }
-  await combat.nextTurn();
-}
-
-function schedule(combat) {
-  const c=combat?.combatant;
-  for (const job of jobs.values()) {
-    if (job.combatId===combat?.id && (job.combatantId!==c?.id || job.round!==combat.round)) job.cancelled=true;
-  }
-  if (!c || !sameTurn(combat,c,combat.round)) return;
-  const token=canvas.tokens.get(c.tokenId);
-  if (!enabled(token)) { chains.delete(combat.id); return; }
-  const round=combat.round;
-  const key=[combat.id,round,c.id].join("/");
-  if (jobs.has(key) || c.getFlag(ID,"lastRound")===round) return;
-  const job={cancelled:false,combatId:combat.id,combatantId:c.id,round,tokenId:token.document.uuid,effectId:marker(token).id};
-  jobs.set(key,job);
-  play(combat,c,round,token,job).catch(error=>{
-    console.error(ID,error);
-    ui.notifications.error(token.name+" 的自動戰鬥已停止，請由 GM 接手。"+error.message);
-  }).finally(()=>jobs.delete(key));
-}
-
 Hooks.once("init",()=>{
   if (game.release.generation!==13 || game.system.id!=="dnd5e" || !/^5\./.test(game.system.version)) return;
   registerDodgeTiming();
@@ -142,26 +89,25 @@ Hooks.once("init",()=>{
   Hooks.on("ready",()=>schedule(game.combat));
   Hooks.on("pauseGame",paused=>{
     if (!paused) return schedule(game.combat);
-    for (const job of jobs.values()) job.cancelled=true;
+    cancel();
   });
-  const cancelEffect=effect=>{
-    for (const job of jobs.values()) {
-      if (job.tokenId===effect.getFlag(ID,"token") && job.effectId===effect.id) job.cancelled=true;
-    }
-  };
   Hooks.on("deleteActiveEffect",cancelEffect);
-  const checkEffect = effect => {
+  const checkToken = uuid => {
     const combat = game.combat;
-    if (combat?.combatant?.token?.uuid === effect.getFlag(ID,"token")) schedule(combat);
+    if (uuid && turnMembers(combat).some(c => c.token?.uuid === uuid)) schedule(combat);
   };
+  const checkEffect = effect => checkToken(effect.getFlag(ID, "token"));
   Hooks.on("createActiveEffect",checkEffect);
   Hooks.on("updateActiveEffect",(effect,changes)=>{
     if (changes.disabled) cancelEffect(effect);
     else if (changes.disabled === false) checkEffect(effect);
   });
   Hooks.on("updateToken",(token,changes)=>{
-    if (changes.flags?.[ID]?.sequence && game.combat?.combatant?.token?.uuid === token.uuid) schedule(game.combat);
+    if (changes.flags?.[ID]?.sequence) checkToken(token.uuid);
   });
-  Hooks.on("deleteCombat",combat=>chains.delete(combat.id));
+  Hooks.on("updateCombat", (combat, changes) => {
+    if (changes.flags?.["shared-token-turns"]?.groups) cancel(combat);
+  });
+  Hooks.on("deleteCombat",cancel);
 });
 

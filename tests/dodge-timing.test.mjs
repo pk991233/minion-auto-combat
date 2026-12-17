@@ -79,3 +79,16 @@ test("timed effects and out-of-combat world time bound the benefit", () => {
   marker.duration.remaining = 0;
   assert.equal(dodgeApplies(a), false);
 });
+
+test("a non-representative loses Dodge when the shared slot starts", () => {
+  const {tokens:[a,b,c],use,turnTo} = encounter();
+  const fight = game.combat;
+  const [leader,companion,target] = fight.turns;
+  fight.turns = [target,leader];
+  fight.getSharedTurnMembers = slot => slot === leader ? [leader,companion] : [slot];
+  turnTo(1,0);
+  use();
+  assert.ok(dodgeApplies(b));
+  turnTo(1,1);
+  assert.deepEqual([a,b,c].map(token => dodgeApplies(token)), [false,false,true]);
+});

@@ -1,6 +1,15 @@
-# 小怪自動戰鬥 0.1.4
+# 小怪自動戰鬥 0.1.5
 
 ## 純AI打造
+
+## 共用回合（v0.1.5）
+
+搭配[統一先攻・共用回合 v0.1.2](https://github.com/pk991233/shared-token-turns/releases/tag/v0.1.2) 使用。每個 NPC Token 都要個別開啟自動戰鬥。代表先行動，其餘成員依編組時的順序行動。上一隻完成移動、攻擊與傷害結算後，下一隻會重新選敵。整組完成後只推進一次。
+
+- 組內有手動成員時，自動成員照常執行，最後由 GM 推進回合。
+- 倒退到同一輪不重複已執行的攻擊。攻擊中途取消、成員變動或活動設定失效時，請由 GM 接手。
+- 也可搭配共用回合 v0.1.1 使用。若要整組只擲一次先攻，請一併更新共用回合。
+- 未啟用共用回合時，仍以單隻 NPC 為單位。閃避依每個 Token 所屬的回合到期。
 
 ## 透過 Foundry 安裝
 
@@ -10,7 +19,7 @@
 https://github.com/pk991233/minion-auto-combat/releases/latest/download/module.json
 ```
 
-也可[下載 v0.1.4 安裝 ZIP](https://github.com/pk991233/minion-auto-combat/releases/download/v0.1.4/minion-auto-combat.zip) 手動安裝。
+也可[下載 v0.1.5 安裝 ZIP](https://github.com/pk991233/minion-auto-combat/releases/download/v0.1.5/minion-auto-combat.zip) 手動安裝。
 
 GM 可以替個別 NPC Token 開啟「自動戰鬥」。輪到牠時，模組會選擇最近的玩家角色或友好單位、移動到射程內、執行指定攻擊，然後推進先攻。GM 可以在角色效果清單或 Token 設定中途停用效果。
 
