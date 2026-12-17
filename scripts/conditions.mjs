@@ -16,6 +16,10 @@ function namedCondition(effect) {
   return !effect.statuses.size && aliases.get(effect.name?.trim().toLowerCase());
 }
 
+export function isDodgeEffect(effect) {
+  return effect.statuses.has("dodging") || effect.statuses.has("dodge") || namedCondition(effect) === "dodging";
+}
+
 export function hasCondition(actor, id) {
   if (actor.statuses.has(id) || (id === "dodging" && actor.statuses.has("dodge"))) return true;
   if (actor.system.traits?.ci?.value?.has(id)) return false;
